@@ -1,77 +1,88 @@
 # minimax-h3-server
 
-Shared "remote UI" for multiple generation pipelines — currently
-[`minimax-h3-windows`](https://github.com/Osaka-Research/minimax-h3-windows)
-(video) and [`nano-banana-windows`](https://github.com/Osaka-Research/nano-banana-windows)
-(image): a page to submit prompts, a type-routed job queue, and where
-finished results land. Deploy this anywhere reachable over HTTPS (a VPS, a
-hosting platform, a tunnel); one or more machines running either pipeline
-poll it for work and upload results back.
+Self-hosted remote prompt UI and type-routed SQLite job queue for multi-GPU [`minimax-h3-windows`](https://github.com/Osaka-Research/minimax-h3-windows) (video) and [`nano-banana-windows`](https://github.com/Osaka-Research/nano-banana-windows) (image) pipelines—two Python dependencies, zero external message brokers.
 
-- `GET /` — web page: pick a type (video/image), submit a prompt, see
-  queued/in-progress/done jobs, view finished results inline. No login —
-  see Auth below (applies to every route, not just this one).
-- `GET /jobs/next?type=video|image` — polled by a pipeline; returns the
-  oldest queued job of that type and marks it claimed, or 204 if none.
-  `type` defaults to `video` if omitted, for pipelines that predate
-  multi-type support. Race-safe under multiple concurrent devices polling
-  at once (verified under `gunicorn -w 4` with 20 simultaneous requests
-  against 5 jobs — each claimed exactly once).
-- `POST /jobs/<job_id>/result` — multipart field `video` or `image`
-  (whichever matches the job's type) — the pipeline uploads its finished
-  result here.
-- `POST /jobs/<job_id>/fail` — a pipeline reports a failed job; re-queued
-  automatically up to `MAX_JOB_RETRIES` before being marked permanently
-  failed.
-- `GET /jobs/<job_id>` — JSON status for one job.
-- `GET /media/<job_id>` — the stored result (video or image, whatever that
-  job produced).
+![Python](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
+![Flask](https://img.shields.io/badge/Flask-SQLite-000000?logo=flask&logoColor=white)
+![GitHub stars](https://img.shields.io/github/stars/Osaka-Research/minimax-h3-server?style=flat)
+![GitHub last commit](https://img.shields.io/github/last-commit/Osaka-Research/minimax-h3-server)
 
-Jobs are stored in a local SQLite file (`data/jobs.db`); results in
-`data/media/`. Both are gitignored - this is local state, not something to
-commit.
+```mermaid
+flowchart LR
+    User["Browser / API Client"] -->|"GET / & POST /jobs"| Server["minimax-h3-server (Flask + SQLite)"]
+    Server -->|"GET /media/<job_id>"| User
+    Server <-->|"GET /jobs/next?type=video\nPOST /jobs/<id>/result (.mp4)"| VideoWorkers["minimax-h3-windows\n(1+ GPU Workers)"]
+    Server <-->|"GET /jobs/next?type=image\nPOST /jobs/<id>/result (.png)"| ImageWorkers["nano-banana-windows\n(1+ GPU Workers)"]
+```
 
-## Auth
+[Quick Start](#quick-start) · [Why This Exists](#why-this-exists) · [Features](#features) · [How It Works](#how-it-works) · [API & Configuration](#api--configuration) · [Deployment & Security](#deployment--security)
 
-None. Every route, including the pipeline-facing ones (`/jobs/next`,
-`/jobs/<id>/result`, `/jobs/<id>/fail`), is open to anyone with this URL.
-That means anyone who has it can queue generation jobs your machines will
-process, or claim/complete jobs as if they were your own pipeline. Deliberate
-tradeoff, not an oversight — if that's not acceptable for your deployment,
-add auth back in front of it (e.g. a reverse proxy with Basic Auth).
+---
 
-## Run locally
+## Why This Exists
+
+Running local GPU generation pipelines usually ties prompt entry and output viewing to the Windows desktop running the model. `minimax-h3-server` decouples prompt submission and result delivery into a lightweight HTTPS-ready Flask app so you can queue jobs from any device and let one or more GPU machines pull work over HTTP.
+
+| Aspect | `minimax-h3-server` | Local Desktop / RDP | Redis + Celery + Object Store |
+| :--- | :--- | :--- | :--- |
+| **Dependencies** | 2 packages (`flask`, `gunicorn`) | Manual remote desktop | Broker, worker backend, bucket |
+| **Multi-GPU Scaling** | Multiple workers poll `/jobs/next` concurrently | Manual prompt splitting per PC | Requires broker & worker config |
+| **Crash Recovery** | Automatic stale-claim timeout + retry cap | Manual job tracking | Depends on ack & visibility setup |
+| **Media Delivery** | Inline browser playback from `data/media/` | Manual file transfer | Separate storage service |
+| **Hosting Footprint** | Single Python process on VPS, PaaS, or tunnel | Tied to GPU host LAN/VPN | Multi-service infrastructure |
+
+---
+
+## Features
+
+- **Type-routed multi-pipeline queue** — Serves both `video` (`minimax-h3-windows`) and `image` (`nano-banana-windows`) jobs from one queue, returning only matching work per worker query (`?type=video|image`).
+- **Race-safe concurrent job claiming** — Uses a compare-and-swap SQLite `UPDATE ... WHERE` loop (with a 30s connection timeout) so multiple GPUs polling simultaneously never claim the same job twice (verified under `gunicorn -w 4` with 20 simultaneous requests against 5 queued jobs).
+- **Self-healing stale claim recovery** — If a worker hangs or loses power mid-job without calling `/fail`, claims older than `STALE_CLAIM_TIMEOUT_MINUTES` (default `30`) automatically become eligible for retry until `MAX_JOB_RETRIES` (default `3`) is exhausted.
+- **Built-in web UI & inline media viewer** — Submit prompts via browser or JSON API, monitor the 50 most recent jobs, inspect worker ID (`X-Worker-Id`), attempt count, and truncated error logs, and play/view finished `.mp4` and `.png` outputs inline.
+- **Zero-config worker contract** — Route paths and multipart upload fields (`video` / `image`) match `minimax-h3-windows` and `nano-banana-windows` defaults out of the box—just set `remote_ui_base_url`.
+- **Automatic SQLite schema migration** — Stores state in `data/jobs.db` and media in `data/media/`, migrating legacy `video_filename` schemas in place on startup.
+
+---
+
+## Quick Start
+
+### 1. Clone and install dependencies
 
 ```bash
+git clone https://github.com/Osaka-Research/minimax-h3-server.git
+cd minimax-h3-server
 pip install -r requirements.txt
+```
+
+### 2. Start the server
+
+For local testing (listens on `0.0.0.0:8000` by default):
+
+```bash
 python app.py
 ```
 
-Listens on `0.0.0.0:8000` (override with `PORT`).
-
-For anything beyond local testing, run it behind a real WSGI server instead
-of Flask's dev server:
+For production or multi-worker deployments, run under Gunicorn:
 
 ```bash
 gunicorn -w 2 -b 0.0.0.0:8000 app:app
 ```
 
-Optional tuning env vars: `MAX_JOB_RETRIES` (default 3),
-`STALE_CLAIM_TIMEOUT_MINUTES` (default 30, for reclaiming jobs whose worker
-crashed without reporting failure).
+### 3. Verify and connect a pipeline
 
-## Deploying so the pipeline machine(s) can reach it
+Check the health endpoint and queue a test job:
 
-This needs to be reachable from wherever a pipeline runs - options include
-a small VPS, a platform like Render/Railway/Fly.io, or a tunnel
-(ngrok/Cloudflare Tunnel) to a machine on your own network. Any of these
-work the same way: run the app (ideally via gunicorn) and get a public
-HTTPS URL. Also set a health check path of `/healthz` if the
-platform supports one and hits `/` by default - `/` is fine to load in a
-browser but a health checker expecting a plain 2xx on `/` can behave
-oddly depending on what's rendered there, `/healthz` is always a bare 200.
+```bash
+curl http://localhost:8000/healthz
+# Expected output: ok
 
-Once you have that URL, on each pipeline machine's `config.json`:
+curl -X POST http://localhost:8000/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "A slow pan across a misty cedar forest at dawn", "type": "video"}'
+# Expected output: {"job_id":"<32-char-hex>"}
+```
+
+Then point each pipeline machine's `config.json` at your server URL:
 
 ```jsonc
 {
@@ -79,20 +90,62 @@ Once you have that URL, on each pipeline machine's `config.json`:
 }
 ```
 
-`fetch_prompt_endpoint` (`/jobs/next`), `upload_endpoint`
-(`/jobs/{job_id}/result`), and `fail_endpoint` (`/jobs/{job_id}/fail`)
-already match this server's routes by default - no need to change those.
-Each pipeline's own config sets the `type` it polls for.
+`fetch_prompt_endpoint` (`/jobs/next`), `upload_endpoint` (`/jobs/{job_id}/result`), and `fail_endpoint` (`/jobs/{job_id}/fail`) match this server's routes by default.
 
-Point more than one machine running the same pipeline at this deployment to
-spread work across multiple GPUs - see `minimax-h3-windows`'s README
-section on running on multiple devices for how job distribution and
-failover behave (applies the same way per-type here).
+---
 
-## Note on Render's ephemeral disk
+## How It Works
 
-If deployed on Render (or similar) **without an attached persistent disk**,
-`data/` - the job queue and every stored result - is wiped on every
-redeploy. Fine for a demo; for anything you don't want to lose, attach a
-persistent disk and mount it at this app's `data/` directory (the path is
-hardcoded relative to `app.py`, not currently an env var).
+1. **Submit**: A user submits a prompt and type (`video` or `image`) via `GET /` or `POST /jobs`, creating a `queued` row in `data/jobs.db`.
+2. **Claim**: Workers poll `GET /jobs/next?type=<type>` (optionally sending `X-Worker-Id`). The server sweeps expired claims, picks the oldest eligible job, and atomically transitions it to `in_progress` while incrementing `claim_count`.
+3. **Complete or Retry**:
+   - On success, the worker uploads the result file to `POST /jobs/<job_id>/result` (`video` -> `<job_id>.mp4`, `image` -> `<job_id>.png`), marking the job `done`.
+   - On error, the worker posts `{"error": "..."}` to `POST /jobs/<job_id>/fail`, which re-queues the job if `claim_count < MAX_JOB_RETRIES`, or marks it `failed`.
+   - If the worker crashes silently, `sweep_stale_claims` and `/jobs/next` reclaim or fail the job after `STALE_CLAIM_TIMEOUT_MINUTES`.
+
+### Key Files
+
+| Path | Role |
+| :--- | :--- |
+| [`app.py`](app.py) | Flask app, HTML UI template, SQLite init/migration, and job queue API |
+| [`requirements.txt`](requirements.txt) | Runtime dependencies (`flask`, `gunicorn`) |
+| `data/jobs.db` | Local SQLite database (auto-created at runtime, gitignored) |
+| `data/media/` | Uploaded `.mp4` and `.png` job outputs (auto-created at runtime, gitignored) |
+
+---
+
+## API & Configuration
+
+### HTTP Endpoints
+
+| Method & Path | Purpose | Request / Response |
+| :--- | :--- | :--- |
+| `GET /` | Web UI | Prompt form + table of the latest 50 jobs with inline `<video>` / `<img>` previews |
+| `POST /jobs` | Create job | Form (`prompt`, `type`) or JSON `{"prompt": str, "type": "video"\|"image"}` -> `201 {"job_id": str}` (or redirect for form) |
+| `GET /jobs/next` | Claim next job | Query `?type=video\|image` (defaults to `video`), optional `X-Worker-Id` header -> `200 {"job_id": str, "prompt": str}` or `204` |
+| `POST /jobs/<job_id>/result` | Upload output | Multipart field `video` (`.mp4`) or `image` (`.png`) matching job `type` -> `200 {"ok": true}` |
+| `POST /jobs/<job_id>/fail` | Report failure | JSON `{"error": str}` -> `200 {"ok": true}` (re-queues until `MAX_JOB_RETRIES`) |
+| `GET /jobs/<job_id>` | Job status | Returns full SQLite job row as JSON, or `404` |
+| `GET /media/<job_id>` | Download/stream output | Serves stored `.mp4` or `.png` from `data/media/`, or `404` |
+| `GET /healthz` | Health check | Always returns `200 ok` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PORT` | `8000` | Listening port when running `python app.py` directly |
+| `MAX_JOB_RETRIES` | `3` | Maximum claim attempts before a failed or stale job is marked permanently `failed` |
+| `STALE_CLAIM_TIMEOUT_MINUTES` | `30` | Minutes before an `in_progress` claim with no result/failure is treated as stale |
+
+---
+
+## Deployment & Security
+
+- **Hosting options**: Deploy behind HTTPS on a VPS, Render, Railway, Fly.io, or expose a local instance with ngrok / Cloudflare Tunnel so remote GPU machines can reach it.
+- **Health check path**: Configure platform health checks to hit `/healthz` rather than `/`, so health probes always receive a lightweight `200 ok`.
+- **Persistent storage (Render / PaaS)**: `DATA_DIR` (`data/`) is resolved relative to `app.py` (not configurable via env var). Without a persistent disk mounted at `data/`, platforms with ephemeral filesystems wipe `jobs.db` and `media/` on every redeploy.
+- **Authentication**: By design, **no routes require authentication**. Anyone with the URL can submit jobs, poll `/jobs/next`, or upload results. If you expose this server beyond a trusted network, put it behind a reverse proxy with Basic Auth or network-level access controls.
+
+---
+
+If this project saved you setup time, consider starring the repository so others running local GPU pipelines can find it.
